@@ -5,6 +5,12 @@
 **Tick capture → lock-free IPC → moving-average strategy → CTP order gateway.**
 Everything is replayable from a flat `tick.log` — no live feed required for backtest or demo.
 
+![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=c%2B%2B&logoColor=white)
+![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20WSL2-Apple?logo=linux)
+![License](https://img.shields.io/badge/license-MIT-informational)
+![Build](https://img.shields.io/badge/build-CMake%20%7C%20Make-brightgreen)
+![Status](https://img.shields.io/badge/status-experimental-orange)
+
 [Architecture](#architecture) · [Quick Start](#quick-start) · [Configuration](#configuration) · [Benchmarks](#benchmarks) · [Replay Determinism](#replay-determinism) · [Security](#security)
 
 ---
