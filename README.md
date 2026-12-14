@@ -1,3 +1,5 @@
+<div align="center"
+
 # ticklab
 
 > A deterministic, replay-driven C++20 pipeline for high-frequency market data and automated order execution.
@@ -12,6 +14,9 @@ Everything is replayable from a flat `tick.log` — no live feed required for ba
 ![Status](https://img.shields.io/badge/status-experimental-orange)
 
 [Architecture](#architecture) · [Quick Start](#quick-start) · [Configuration](#configuration) · [Benchmarks](#benchmarks) · [Replay Determinism](#replay-determinism) · [Security](#security)
+
+
+</div>
 
 ---
 
