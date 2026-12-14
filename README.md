@@ -1,65 +1,56 @@
-<div align="center">
-
 # ticklab
 
-**A deterministic, replay-driven C++20 pipeline for high-frequency market data and automated order execution.**
+> A deterministic, replay-driven C++20 pipeline for high-frequency market data and automated order execution.
 
-Tick-capture → lock-free IPC → moving-average strategy → CTP order gateway.
-Fully replayable from a flat log — no live feed required for backtest or demo.
+**Tick capture → lock-free IPC → moving-average strategy → CTP order gateway.**
+Everything is replayable from a flat `tick.log` — no live feed required for backtest or demo.
 
-![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=c%2B%2B&logoColor=white)
-![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20WSL2-Apple?logo=linux)
-![License](https://img.shields.io/badge/license-MIT-informational)
-![Build](https://img.shields.io/badge/build-CMake%20%7C%20Make-brightgreen)
-![Status](https://img.shields.io/badge/status-experimental-orange)
-
-[Architecture](#architecture) · [Quick Start](#quick-start) · [Configuration](#configuration) · [Benchmarks](#benchmarks) · [Replay Determinism](#replay-determinism) · [Contributing](#contributing)
-
-</div>
+[Architecture](#architecture) · [Quick Start](#quick-start) · [Configuration](#configuration) · [Benchmarks](#benchmarks) · [Replay Determinism](#replay-determinism) · [Security](#security)
 
 ---
 
 ## Why ticklab
 
-Most retail trading skeletons are either **toy scripts** (no IPC, no replay, no reproducibility) or **vendor-locked fat frameworks**. ticklab sits in between:
+Most retail trading skeletons are either toy scripts (no IPC, no replay, no reproducibility) or vendor-locked fat frameworks. ticklab sits in between:
 
-- **Deterministic** — every run is a pure function of `tick.log`. Same input ⇒ same signal sequence ⇒ same order sequence. Verifiable by [`verify_repro.sh`](verify_repro.sh).
-- **Decoupled** — market-data capture and order execution are separate processes talking over a Unix domain socket. One can crash and restart without the other.
-- **Lock-free hot path** — the single-producer / multi-consumer ring buffer on the capture→strategy boundary uses acquire-release atomics, no mutex on the critical path. A mutex-based variant is kept side-by-side for A/B measurement.
+- **Deterministic** — a run is a pure function of `tick.log`. Same input ⇒ same signal sequence ⇒ same order sequence. Replay the same log N times and diff the emitted signals.
+- **Decoupled** — market-data capture and order execution are **separate processes** talking over a Unix domain socket. Either can restart without taking down the other.
+- **Lock-free hot path** — the capture→strategy hand-off uses a single-producer ring buffer with acquire-release atomics, no mutex on the critical path. A `std::mutex` variant is kept side-by-side for A/B measurement (`bench_queue`).
 - **Minimal surface** — ~2 kLOC of core C++. No Boost, no heavy middleware. Just the CTP SDK for the gateway.
 
-> ⚠️ This is an **experimental / educational** project. It targets the OpenCTP 7×24 **simulated** environment. Do **not** point it at a production broker account without a security review — see [Security](#security).
+> ⚠️ **Experimental / educational.** Targets the **OpenCTP 7×24 public simulated environment**. Do **not** point it at a production broker account without a security review — see [Security](#security).
 
 ---
 
 ## Architecture
 
 ```
-                         ┌────────────────────────┐
-   CTP Market Data  ───► │  quote_proc            │
-   (or tick.log replay)  │  • capture / replay    │
-                         │  • ring buffer (SPSC)  │
-                         └───────────┬────────────┘
-                                     │ Unix domain socket  (/tmp/strategy_sock)
-                                     │  TradeSignalMsg { code, side, price, qty }
-                         ┌───────────▼────────────┐
-                         │  trade_proc            │
-                         │  • MA strategy         │
-                         │  • signal dedup        │
-                         │  • risk gate (stub)    │
-                         └───────────┬────────────┘
-                                     │ CTP TraderApi
-                         ┌───────────▼────────────┐
-                         │  OpenCTP 7×24 (sim)    │
-                         │  OnRtnOrder / Trade    │
-                         └────────────────────────┘
+ CTP Market Data ──► ┌──────────────────┐
+ (or tick.log replay)  │   quote_proc     │
+                       │ • capture/replay │
+                       │ • ring buffer    │
+                       └────────┬─────────┘
+                                │ Unix domain socket  (/tmp/strategy_sock)
+                                │ TradeSignalMsg { code, side, price, qty }
+                       ┌────────▼─────────┐
+                       │   trade_proc     │
+                       │ • MA strategy    │
+                       │ • signal dedup   │
+                       │ • risk gate stub │
+                       └────────┬─────────┘
+                                │ CTP TraderApi
+                       ┌────────▼─────────┐
+                       │ OpenCTP 7×24 sim │
+                       │ OnRtnOrder/Trade │
+                       └──────────────────┘
 ```
 
 | Stage | Binary | Responsibility |
-|-------|--------|----------------|
+|---|---|---|
 | Capture / Replay | `quote_proc` | Subscribe to CTP MD or replay `tick.log` at a fixed rate; publish ticks into the ring buffer |
-| Strategy + Gateway | `trade_proc` | Consume ticks, compute moving averages, emit signals, translate them into CTP orders |
-| Data gen | `gen_fake` | Produce a synthetic `tick.log` (optionally pinned to a single instrument) for offline runs |
+| Strategy + Gateway | `trade_proc` | Consume signals, run MA strategy with dedup, translate into CTP orders |
+| Data gen | `gen_fake` | Produce a synthetic `tick.log` (optionally pinned to one instrument) for offline runs |
+| Benchmark | `bench_queue` | A/B the lock-free ring vs the mutex queue |
 
 ---
 
@@ -67,23 +58,23 @@ Most retail trading skeletons are either **toy scripts** (no IPC, no replay, no 
 
 ### Prerequisites
 
-- A C++20 toolchain (`g++ ≥ 10` / `clang++ ≥ 12`)
-- Linux or WSL2 (Unix domain sockets + `eventfd`; macOS works with a kqueue shim)
-- The [CTP API](https://www.openctp.cn/) SDK (`libthostmduserapi.so`, `libthosttraderapi.so`) placed at `CTP_DIR`
+- A C++20 toolchain (g++ ≥ 10 / clang++ ≥ 12)
+- Linux or WSL2 (Unix domain sockets; the hot path is Linux-native)
+- The CTP API SDK (`libthostmduserapi_se.so`, `libthosttraderapi_se.so`) at `CTP_DIR` — **only** if you want the live gateway. Offline replay needs no SDK.
 
 ### Build
 
 ```bash
-git clone https://github.com/<you>/ticklab.git && cd ticklab
+git clone https://github.com/Palette-ch/ticklab.git && cd ticklab
 
-# pure offline build (no CTP SDK needed — dry-run mode)
+# pure offline build (no CTP SDK — dry-run mode)
 make
 
 # with the real CTP gateway
 make HAVE_CTP=1 CTP_DIR=/opt/ctp
 ```
 
-Artifacts land in `bin/`.
+Artifacts land in `bin/`: `gen_fake`, `quote_proc`, `trade_proc`, `bench_queue`.
 
 ### Run a replay (no broker connection needed)
 
@@ -95,50 +86,63 @@ Artifacts land in `bin/`.
 export LD_LIBRARY_PATH=/opt/ctp/lib:$LD_LIBRARY_PATH
 ./bin/trade_proc --ctp --sock /tmp/strategy_sock
 
-# 3. terminal B — once login succeeds (OnRspSettlementInfoConfirm ErrorID=0):
+# 3. terminal B — once login succeeds:
 ./bin/quote_proc --replay tick.log --speed 20 --sock /tmp/strategy_sock
 ```
 
-Expected on terminal A:
+Expected on **terminal A**:
 
 ```
-[td] OnRspUserLogin ErrorID=0
+[td] OnFrontConnected
+[td] OnRspUserLogin ErrorID=0 msg=成功
 [td] OnRspSettlementInfoConfirm ErrorID=0
-[trade] seq=1 BUY TEST price=10.000 qty=100
+[trade] quote_proc connected (dry=0 ctp=1)
+[trade] seq=1 BUY TEST price=10 qty=100
 [ctp] ReqOrderInsert TEST ret=0
-[ctp] OnRtnOrder TEST status=a   # accepted
-[ctp] OnRtnOrder TEST status=3   # reported
+[ctp] OnRtnOrder TEST status=a msg=...      # accepted into the book
+[ctp] OnRtnOrder TEST status=3 msg=...      # reported  ← acceptance criterion #4
 ```
 
-`--speed` controls replay rate (`N` × real-time; `100000` ≈ drain instantly). Omit `--ctp` to run in dry-run mode with no SDK and no network.
+`--speed` controls replay rate (N × real-time; a very large value drains instantly).
+Omit `--ctp` to run `trade_proc` in **dry-run** mode — no SDK, no network.
+
+> **Price tick size:** the `TEST` instrument uses an integer minimum price increment, so order prices are rounded to a whole number (`10.006` → `10`). A non-integer price is rejected by CTP with `ErrorID=1007`.
 
 ---
 
 ## Configuration
 
-Everything sensitive is read from the environment — **never commit credentials**.
+### Runtime flags
 
-| Variable | Required | Default | Purpose |
-|----------|----------|---------|---------|
-| `CTP_BROKER_ID` | for gateway | _(empty)_ | Broker ID (OpenCTP ignores it) |
-| `CTP_USER_ID` | for gateway | — | Account |
-| `CTP_PASSWORD` | for gateway | — | Password |
-| `CTP_MD_FRONT` | no | — | Market-data front address |
-| `CTP_TD_FRONT` | no | — | Trade front address |
-| `LD_LIBRARY_PATH` | for gateway | — | Must include the CTP SDK `lib/` |
+| Flag | Used by | Purpose |
+|---|---|---|
+| `--ctp` | `trade_proc` | Enable the real CTP gateway (omit for dry-run) |
+| `--sock <path>` | both | Unix domain socket path (default `/tmp/strategy_sock`) |
+| `--replay <file>` | `quote_proc` | Replay a `tick.log` instead of subscribing to a live feed |
+| `--speed <N>` | `quote_proc` | Replay rate multiplier |
 
-Copy `.env.example` to `.env`, fill it in, and `source` it before launching. `.env` and any `*_flow/` directory are git-ignored.
+### Credentials
+
+ Credentials for the **public 7×24 simulation** are hard-coded in `include/ctp_gateway.hpp`:
+
+```cpp
+static const char* CTP_BROKER = "";        // TTS does not validate BrokerID
+static const char* CTP_USER   = "*****";   // 7×24 simulation account
+static const char* CTP_PASS   = "123456";  // public simulation password
+```
+
+These are the **published OpenCTP 7×24 test credentials** — a public simulated environment carrying no real funds, so committing them leaks no secret. If you rotate to your own or a production account, **do not hard-code** — read from the environment instead (see [Security](#security)).
 
 ---
 
 ## Benchmarks
 
-The capture→strategy hand-off has two implementations selectable at build time.
+The capture→strategy hand-off ships two implementations, selected at build time.
 
 | Queue | Throughput (M msg/s) | p50 latency (ns) | p99 latency (ns) |
-|-------|----------------------|------------------|------------------|
-| `SpscRing` (lock-free, acquire-release) | _measure me_ | _measure me_ | _measure me_ |
-| `MutexQueue` (`std::mutex` + `std::queue`) | _measure me_ | _measure me_ | _measure me_ |
+|---|---|---|---|
+| `SpscRing` (lock-free, acquire-release) | *measure me* | *measure me* | *measure me* |
+| `MutexQueue` (`std::mutex` + `std::queue`) | *measure me* | *measure me* | *measure me* |
 
 Reproduce on your hardware:
 
@@ -147,21 +151,27 @@ make bench
 ./bin/bench_queue --msgs 10000000 --readers 1
 ```
 
-Fill in the table with your numbers before publishing — they are hardware- and compiler-dependent.
+Fill the table with your own numbers before publishing — they are hardware- and compiler-dependent.
 
 ---
 
 ## Replay Determinism
 
-Acceptance criterion #5: *the same tick log must yield the same open/close sequence across runs.*
+**Acceptance criterion #5:** the same `tick.log` must yield the same open/close signal sequence across runs.
+
+Replay the fixture several times, capture the `SIGNAL`/`[trade]` lines each run, and diff them:
 
 ```bash
-./verify_repro.sh tick.log 3
-# → run 1 OK  run 2 OK  run 3 OK
-# → PASS: signal sequences identical across 3 replays
+for i in 1 2 3; do
+  ./bin/quote_proc --replay tick.log --speed 20 --sock /tmp/strategy_sock > run_$i.log 2>&1
+done
+grep -E "SIGNAL|\[trade\]" run_1.log > s1.txt
+grep -E "SIGNAL|\[trade\]" run_2.log > s2.txt
+grep -E "SIGNAL|\[trade\]" run_3.log > s3.txt
+diff s1.txt s2.txt && diff s2.txt s3.txt && echo "PASS: signal sequences identical across 3 replays"
 ```
 
-The script replays the fixture N times, hashes each emitted signal sequence, and fails loudly on any divergence.
+No diff output + `PASS` = determinism holds.
 
 ---
 
@@ -176,21 +186,26 @@ src/
   quote_proc.cpp    # capture / replay entry
   trade_proc.cpp    # strategy + order entry
   gen_fake.cpp      # synthetic fixture generator
+  bench_queue.cpp   # queue A/B benchmark
+Makefile
 ```
 
 ---
 
 ## Security
 
-- The 7×24 OpenCTP environment is **public and simulated**. Accounts carry no real funds, but **never hard-code a password**.
-- `include/ctp_gateway.hpp` must read `CTP_PASSWORD` from the environment. If you keep a local default for convenience, make sure it is stripped before any `git push` — see [`.gitignore`](.gitignore).
-- If you ever rotate to a production account: enable TLS where the SDK supports it, add an order-rate limiter and a daily loss cap in the `trade_proc` risk gate, and treat the socket as trusted-local only.
+- The **7×24 OpenCTP** environment is public and simulated. The hard-coded credentials are the published test credentials and carry **no real funds** — committing them leaks no secret.
+- That said, **never hard-code a production password.** Before pointing this at a real broker:
+  - read `CTP_USER` / `CTP_PASS` / `CTP_BROKER` from the environment (e.g. `getenv`), not source;
+  - add an order-rate limiter and a daily loss cap in the `trade_proc` risk gate;
+  - treat the Unix socket as trusted-local only; enable TLS where the SDK supports it.
+- Keep `*_flow/` (log directories) and any local `.env` out of git.
 
 ---
 
 ## Roadmap
 
-- [ ] CMake presets + vcpkg manifest for the CTP SDK
+- [ ] Credentials via environment variables + `.env.example`
 - [ ] Pluggable strategy interface (MA is hard-coded today)
 - [ ] Prometheus metrics exporter for queue depth / order latency
 - [ ] Order-state machine with idempotent recovery across restarts
@@ -201,20 +216,14 @@ src/
 
 Issues and PRs welcome. Please:
 
-1. Keep the hot path allocation-free; run `make bench` before/after.
-2. Run `./verify_repro.sh` — determinism is a hard gate.
-3. Never commit credentials or `*_flow/` artifacts.
+- Keep the hot path allocation-free; run `make bench` before/after.
+- Verify replay determinism (see [Replay Determinism](#replay-determinism)) — it's a hard gate.
+- Never commit real credentials or `*_flow/` artifacts.
 
 ---
 
 ## License
 
-[MIT](LICENSE) © ticklab contributors. The CTP SDK is proprietary software of its respective vendor and is **not** redistributed here.
+MIT © ticklab contributors. The CTP SDK is proprietary software of its respective vendor and is **not** redistributed here.
 
----
-
-<div align="center">
-
-<sub>Built for learning market-microstructure and low-latency systems. Not financial advice.</sub>
-
-</div>
+*Built for learning market-microstructure and low-latency systems. Not financial advice.*
