@@ -1,4 +1,3 @@
-# ticklab
 <div align="center">
 
 # ticklab
